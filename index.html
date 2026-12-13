@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIお絵描き早当てバトル</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/ml5@0.12.2/dist/ml5.min.js"></script>
+<style>
+body{margin:0;padding:12px;background:#2f5d50;color:#fff;font-family:sans-serif;text-align:center}
+main{max-width:420px;margin:auto}
+h1{font-size:22px}
+button,input{font-size:18px;padding:10px 16px;margin:4px;border:0;border-radius:6px}
+button{background:#ffd84d;color:#222;font-weight:bold}
+button:disabled{opacity:.4}
+input{width:110px}
+canvas{width:100%;background:#fff;border-radius:8px;touch-action:none}
+#theme{font-size:26px;font-weight:bold;color:#ffd84d}
+#ai{font-size:20px;min-height:30px;margin:6px}
+#opp{width:50%;display:none;margin:8px auto;background:#fff;border-radius:8px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>AIお絵描き早当てバトル</h1>
+<p id="status">AIを読み込み中…</p>
+
+<div id="lobby">
+  <button id="create">部屋を作る</button><br>
+  <input id="code" inputmode="numeric" maxlength="4" placeholder="4桁の番号">
+  <button id="join">参加する</button>
+</div>
+
+<div id="game" hidden>
+  <div>あなた <b id="me">0</b> - <b id="you">0</b> 相手　⏱<span id="time">60</span></div>
+  <div id="theme">お題を待っています</div>
+  <canvas id="cv" width="280" height="280"></canvas>
+  <div id="ai"></div>
+  <button id="clear">全部消す</button>
+  <button id="start" disabled>スタート</button>
+  <img id="opp" alt="相手の絵">
+</div>
+</main>
+
+<script>
+const WORDS={apple:'りんご',banana:'バナナ',cat:'ねこ',fish:'さかな',house:'家',star:'星',sun:'太陽',tree:'木',car:'車',flower:'花',umbrella:'かさ',bicycle:'自転車',clock:'時計',eye:'目',key:'かぎ',ladder:'はしご',lightning:'かみなり',moon:'月',mushroom:'きのこ',snowman:'雪だるま',pizza:'ピザ',butterfly:'ちょうちょ',airplane:'飛行機',scissors:'はさみ',envelope:'封筒',crown:'王冠','ice cream':'アイスクリーム'};
+const PREFIX='oekaki-quiz-v1-', LIMIT=60, GOAL=3;
+const $=id=>document.getElementById(id);
+const cv=$('cv'), g=cv.getContext('2d');
+
+let peer, conn, isHost=false, model, modelReady=false, peerReady=false;
+let round=0, word='', playing=false, solved=false, startAt=0;
+let score={host:0,guest:0}, times={}, judgeTimer=null;
+let drawing=false, last, box, ink=0, dirty=false, busy=false;
+
+const status=t=>$('status').textContent=t;
+const send=d=>conn&&conn.open&&conn.send(d);
+
+model=ml5.imageClassifier('DoodleNet',()=>{
+  modelReady=true;
+  status(conn&&conn.open?'準備OK！':'AIの準備OK。部屋を作るか参加してください');
+  hello();
+});
+
+// ---- P2P接続 ----
+$('create').onclick=()=>{
+  isHost=true;
+  const code=String(Math.floor(1000+Math.random()*9000));
+  if(peer)peer.destroy();
+  peer=new Peer(PREFIX+code);
+  peer.on('open',()=>status('部屋番号：'+code+'　相手に教えてね'));
+  peer.on('connection',c=>{
+    if(conn&&conn.open){c.on('open',()=>c.close());return;}
+    setup(c);
+  });
+  peer.on('error',e=>status('エラー：'+e.type+'（もう一度押してください）'));
+};
+
+$('join').onclick=()=>{
+  const code=$('code').value.trim();
+  if(!/^\d{4}$/.test(code))return status('4桁の番号を入れてください');
+  isHost=false;
+  if(peer)peer.destroy();
+  peer=new Peer();
+  peer.on('open',()=>setup(peer.connect(PREFIX+code,{reliable:true})));
+  peer.on('error',e=>status('接続できません：'+e.type));
+  status('接続中…');
+};
+
+function setup(c){
+  conn=c;
+  c.on('open',()=>{
+    $('lobby').hidden=true; $('game').hidden=false;
+    $('start').hidden=!isHost;
+    status(isHost?'相手が来ました！':'接続OK！相手のスタートを待ってね');
+    hello();
+  });
+  c.on('data',onData);
+  c.on('close',()=>{
+    playing=false; peerReady=false; clearTimeout(judgeTimer);
+    $('start').disabled=true;
+    status('相手との接続が切れました。ページを再読み込みしてください');
+  });
+}
+
+function hello(){
+  if(!isHost&&modelReady)send({t:'ready'});
+  updateStart();
+}
+function updateStart(){
+  $('start').disabled=!(isHost&&modelReady&&peerReady&&!playing);
+}
+
+function onData(d){
+  if(d.t==='ready'&&isHost){peerReady=true;updateStart();}
+  if(d.t==='start'&&!isHost)begin(d);
+  if(d.t==='done'&&isHost&&d.r===round)report('guest',d.ms);
+  if(d.t==='result'&&!isHost&&d.r===round)finish(d);
+  if(d.t==='img'&&d.r===round){$('opp').src=d.img;$('opp').style.display='block';}
+}
+
+// ---- ゲーム進行 ----
+$('start').onclick=()=>{
+  if(score.host>=GOAL||score.guest>=GOAL)score={host:0,guest:0};
+  const keys=Object.keys(WORDS).filter(k=>k!==word);
+  const d={t:'start',r:round+1,w:keys[Math.floor(Math.random()*keys.length)],score};
+  send(d); begin(d);
+};
+
+function begin(d){
+  round=d.r; word=d.w; score=d.score; times={}; judgeTimer=null;
+  playing=true; solved=false; startAt=performance.now();
+  clearCanvas(); showScore(); updateStart();
+  $('opp').style.display='none';
+  $('theme').textContent='お題：'+WORDS[word];
+  $('ai').textContent='AI：見ています…';
+}
+
+function report(who,ms){
+  times[who]=ms;
+  // 通信の遅れを考えて少し待ち、かかった時間で比べる
+  if(!judgeTimer)judgeTimer=setTimeout(judge,1000);
+}
+
+function judge(){
+  if(!playing)return;
+  clearTimeout(judgeTimer);
+  const h=times.host??Infinity, j=times.guest??Infinity;
+  const winner=h<j?'host':j<h?'guest':null;
+  if(winner)score[winner]++;
+  const d={t:'result',r:round,winner,times,score};
+  send(d); finish(d);
+}
+
+function finish(d){
+  playing=false; drawing=false; score=d.score; showScore();
+  const mine=isHost?'host':'guest';
+  let msg=!d.winner?'引き分け！':d.winner===mine?'🎉 あなたの勝ち！':'😢 相手の勝ち！';
+  if(d.winner)msg+='（'+(d.times[d.winner]/1000).toFixed(1)+'秒）';
+  if(score.host>=GOAL||score.guest>=GOAL)msg+=score[mine]>=GOAL?' 🏆優勝！':' ゲーム終了';
+  $('ai').textContent=msg;
+  send({t:'img',r:round,img:cv.toDataURL()});
+  updateStart();
+}
+
+function showScore(){
+  $('me').textContent=score[isHost?'host':'guest'];
+  $('you').textContent=score[isHost?'guest':'host'];
+}
+
+setInterval(()=>{
+  if(!playing)return;
+  const left=LIMIT-(performance.now()-startAt)/1000;
+  $('time').textContent=Math.max(0,Math.ceil(left));
+  if(isHost&&left<=-1)judge();
+},200);
+
+// ---- AI判定 ----
+setInterval(async()=>{
+  if(!playing||solved||busy||!dirty||ink<80)return;
+  busy=true; dirty=false;
+  const r=round, ms=performance.now()-startAt;
+  try{
+    // 描いた部分を切り抜いて拡大すると当たりやすい
+    const side=Math.max(box.x2-box.x1,box.y2-box.y1)+40;
+    const tmp=document.createElement('canvas');
+    tmp.width=tmp.height=280;
+    const t=tmp.getContext('2d');
+    t.fillStyle='#fff'; t.fillRect(0,0,280,280);
+    t.drawImage(cv,(box.x1+box.x2-side)/2,(box.y1+box.y2-side)/2,side,side,0,0,280,280);
+
+    const res=await model.classify(tmp,5);
+    if(r===round&&playing&&ms<=LIMIT*1000){
+      const names=res.map(x=>x.label.toLowerCase().replace(/_/g,' '));
+      if(names.slice(0,3).includes(word)){
+        solved=true;
+        $('ai').textContent='AI：わかりました！「'+WORDS[word]+'」です！';
+        if(isHost)report('host',ms); else send({t:'done',r,ms});
+      }else{
+        $('ai').textContent='AI：うーん…「'+(WORDS[names[0]]||names[0])+'」かな？';
+      }
+    }
+  }catch(e){console.error(e);}
+  busy=false;
+},600);
+
+// ---- お絵描き ----
+function clearCanvas(){
+  g.fillStyle='#fff'; g.fillRect(0,0,280,280);
+  box={x1:280,y1:280,x2:0,y2:0}; ink=0; dirty=false;
+}
+function pos(e){
+  const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*280/r.width,y:(e.clientY-r.top)*280/r.height};
+}
+function line(a,b){
+  g.strokeStyle='#000'; g.lineWidth=8; g.lineCap='round';
+  g.beginPath(); g.moveTo(a.x,a.y); g.lineTo(b.x,b.y); g.stroke();
+  for(const p of [a,b]){
+    box.x1=Math.min(box.x1,p.x); box.y1=Math.min(box.y1,p.y);
+    box.x2=Math.max(box.x2,p.x); box.y2=Math.max(box.y2,p.y);
+  }
+  ink+=Math.hypot(b.x-a.x,b.y-a.y); dirty=true;
+}
+cv.onpointerdown=e=>{
+  if(!playing||solved)return;
+  drawing=true; cv.setPointerCapture(e.pointerId);
+  last=pos(e); line(last,last);
+};
+cv.onpointermove=e=>{
+  if(!drawing||solved)return;
+  const p=pos(e); line(last,p); last=p;
+};
+cv.onpointerup=cv.onpointercancel=()=>drawing=false;
+$('clear').onclick=()=>{if(playing&&!solved)clearCanvas();};
+clearCanvas();
+</script>
+</body>
+</html>
